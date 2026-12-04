@@ -1,4 +1,5 @@
-import { callGemini, ADAPTIVE_PAST_SELF_INSTRUCTIONS } from './geminiService';
+import { callAI } from './aiService';
+import { ADAPTIVE_PAST_SELF_INSTRUCTIONS } from './geminiService';
 import { buildContext, formatContextPrompt } from './contextBuilder';
 import { JournalEntry } from '../store/journalStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -97,7 +98,7 @@ Current Entry: "${safeEntryContent}"
 Mood: ${mood}
 ${hasPastContext ? `Past entries (for pattern context):\n${contextStr}` : ''}`;
 
-    const response = await callGemini(prompt, { 
+    const response = await callAI(prompt, { 
       systemInstruction: systemPrompt,
       schema: insightsSchema,
     });
@@ -163,7 +164,7 @@ export const generatePatternAnalysis = async (
 Entries:
 ${entriesSummary}`;
 
-    const response = await callGemini(prompt, { 
+    const response = await callAI(prompt, { 
       systemInstruction: systemPrompt,
       schema: patternSchema,
     });
@@ -211,7 +212,7 @@ Respond with strictly this JSON structure:
   ]
 }`;
 
-    const response = await callGemini(prompt, { systemInstruction: systemPrompt });
+    const response = await callAI(prompt, { systemInstruction: systemPrompt });
     const cleaned = response.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
     const parsed = JSON.parse(cleaned);
 
@@ -242,7 +243,7 @@ export const generatePatternObservation = async (entries: JournalEntry[]): Promi
     const systemPrompt = await getSystemPrompt();
     const prompt = `Based on these recent entries, give ONE sharp observation or encouragement (under 2 sentences) addressing the user as 'You':\n\n${contextStr}`;
 
-    const response = await callGemini(prompt, { systemInstruction: systemPrompt });
+    const response = await callAI(prompt, { systemInstruction: systemPrompt });
     return response.trim() || 'Notice what drained you today versus what gave you energy.';
   } catch (error) {
     return 'Notice the difference between what you can control and what you cannot.';
@@ -263,7 +264,7 @@ ${recentEntriesStr}
 Respond with strictly this JSON:
 { "cards": [ { "title": "string (max 4 words)", "topic": "stress" | "growth" | "reflection" | "energy" } ] }`;
 
-    const response = await callGemini(prompt);
+    const response = await callAI(prompt);
     const cleaned = response.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
     const parsed = JSON.parse(cleaned);
 
@@ -290,7 +291,7 @@ ${recentContext}
 
 Give ONE clear, direct realization (under 2 sentences) on how to handle this state without falling into past traps. Address them as 'You'. Output plain text only, no JSON formatting.`;
 
-    const response = await callGemini(prompt, { systemInstruction: systemPrompt });
+    const response = await callAI(prompt, { systemInstruction: systemPrompt });
     let text = response.trim();
 
     // If Gemini still returned JSON, extract the text value
