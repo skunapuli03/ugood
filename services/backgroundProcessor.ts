@@ -163,8 +163,9 @@ export const BackgroundProcessor = {
                 data: { screen: '/notifications' },
             },
             trigger: {
-                seconds: 4 * 60 * 60 // Delay for 4 hours
-            } as any,
+                type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+                seconds: 4 * 60 * 60, // Delay for 4 hours
+            },
         });
 
         await useNotificationStore.getState().fetchNotifications(userId);
@@ -231,8 +232,9 @@ export const BackgroundProcessor = {
                 data: { screen: '/notifications' },
             },
             trigger: {
-                seconds: 4 * 60 * 60 // Delay for 4 hours
-            } as any,
+                type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+                seconds: 4 * 60 * 60, // Delay for 4 hours
+            },
         });
 
         await useNotificationStore.getState().fetchNotifications(userId);

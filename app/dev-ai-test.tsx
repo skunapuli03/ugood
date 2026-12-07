@@ -3,7 +3,7 @@
  * Shows Apple Intelligence availability and runs each AI function against sample entries,
  * reporting which provider answered and how long it took. Redirects away in production builds.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
     View,
     Text,
@@ -65,6 +65,7 @@ export default function DevAITestScreen() {
     const [mood, setMood] = useState('Anxious');
     const [running, setRunning] = useState<string | null>(null);
     const [results, setResults] = useState<TestResult[]>([]);
+    const scrollRef = useRef<ScrollView>(null);
 
     useEffect(() => {
         getAppleAIAvailability().then(setAvailability);
@@ -83,7 +84,8 @@ export default function DevAITestScreen() {
             output = `ERROR: ${e?.message ?? String(e)}`;
         }
         const result = { name, provider: getLastProvider() ?? 'none', ms: Date.now() - start, output };
-        setResults((prev) => [result, ...prev]);
+        // Append and scroll down so the newest result is visible below the buttons
+        setResults((prev) => [...prev, result]);
         setRunning(null);
     };
 
@@ -113,13 +115,17 @@ export default function DevAITestScreen() {
     return (
         <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
             <View style={styles.header}>
-                <TouchableOpacity onPress={() => router.back()}>
+                <TouchableOpacity onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))}>
                     <Ionicons name="arrow-back" size={24} color={colors.light.text} />
                 </TouchableOpacity>
                 <Text style={styles.title}>AI Test (dev only)</Text>
             </View>
 
-            <ScrollView contentContainerStyle={styles.content}>
+            <ScrollView
+                ref={scrollRef}
+                contentContainerStyle={styles.content}
+                onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
+            >
                 <View style={styles.card}>
                     <Text style={styles.label}>Apple Intelligence availability</Text>
                     <Text style={[styles.value, availability === 'available' && styles.ok]}>{availability}</Text>
@@ -153,7 +159,7 @@ export default function DevAITestScreen() {
                 </TouchableOpacity>
 
                 {results.map((r, i) => (
-                    <View key={`${r.name}-${results.length - i}`} style={styles.card}>
+                    <View key={`${r.name}-${i}`} style={styles.card}>
                         <Text style={styles.label}>
                             {r.name} · {r.provider} · {r.ms} ms
                         </Text>
