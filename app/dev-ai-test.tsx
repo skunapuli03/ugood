@@ -1,9 +1,9 @@
 /**
  * Dev-only AI test screen. Open with: npx uri-scheme open ugood://dev-ai-test --ios
- * Shows Apple Intelligence availability and runs each AI function against sample entries,
- * reporting which provider answered and how long it took. Redirects away in production builds.
+ * Runs the fixed cases in services/aiTestCases.ts against Apple, Gemini, or both, and checks the
+ * raw model response so canned fallbacks show up as failures. Redirects away in production builds.
  */
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
     View,
     Text,
@@ -12,60 +12,133 @@ import {
     TouchableOpacity,
     ScrollView,
     ActivityIndicator,
+    Share,
 } from 'react-native';
 import { Redirect, useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { colors, spacing, borderRadius } from '../utils/theme';
-import { getAppleAIAvailability, getLastProvider } from '../services/aiService';
 import {
-    generateInsights,
-    generatePatternAnalysis,
-    generateMoodTrendTips,
-    generatePatternObservation,
-    generateForYouCards,
-    generateMoodStrategy,
-} from '../services/offlineAI';
+    AIProvider,
+    ProviderOverride,
+    getAppleAIAvailability,
+    getLastCall,
+    clearLastCall,
+    setProviderOverride,
+} from '../services/aiService';
+import {
+    AI_TEST_CASES,
+    AITestCase,
+    DEFAULT_TIME_LIMIT_MS,
+    SAMPLE_ENTRIES,
+    insightsChecks,
+    parseModelJson,
+} from '../services/aiTestCases';
+import { generateInsights } from '../services/offlineAI';
 import { BackgroundProcessor } from '../services/backgroundProcessor';
-import { JournalEntry } from '../store/journalStore';
 import { useUserStore } from '../store/userStore';
 
-const SAMPLE_ENTRIES: JournalEntry[] = [
-    { content: 'I froze up in the team meeting again and spent all night replaying what I should have said.', mood: 'Anxious', daysAgo: 1 },
-    { content: 'Went for a long walk after work and actually felt clear-headed for the first time this week.', mood: 'Calm', daysAgo: 2 },
-    { content: 'Stayed up scrolling until 2am even though I promised myself I would sleep early.', mood: 'Tired', daysAgo: 3 },
-    { content: 'Called my sister and we laughed about old stuff. I forget how much that helps.', mood: 'Happy', daysAgo: 4 },
-    { content: 'Another deadline slipped. I keep saying yes to things I do not have time for.', mood: 'Stressed', daysAgo: 5 },
-].map((e, i) => {
-    const date = new Date(Date.now() - e.daysAgo * 24 * 60 * 60 * 1000).toISOString();
-    return {
-        id: `sample-${i}`,
-        user_id: 'sample',
-        title: '',
-        content: e.content,
-        mood: e.mood,
-        created_at: date,
-        updated_at: date,
-    };
-});
+type ProviderChoice = ProviderOverride | 'both';
+type Status = 'pass' | 'fail' | 'error' | 'no-call';
 
-interface TestResult {
-    name: string;
-    provider: string;
+interface CaseResult {
+    provider: AIProvider | 'none';
+    status: Status;
     ms: number;
+    checks: { name: string; passed: boolean }[];
+    raw: string | null;
+    error: string | null;
     output: string;
+}
+
+const PROVIDER_CHOICES: { value: ProviderChoice; label: string }[] = [
+    { value: 'auto', label: 'Auto' },
+    { value: 'apple', label: 'Apple' },
+    { value: 'gemini', label: 'Gemini' },
+    { value: 'both', label: 'Both' },
+];
+
+const STATUS_LABEL: Record<Status, string> = {
+    pass: 'PASS',
+    fail: 'FAIL',
+    error: 'MODEL ERROR',
+    'no-call': 'NO MODEL CALL',
+};
+
+const STATUS_COLOR: Record<Status, string> = {
+    pass: '#2E7D32',
+    fail: '#C62828',
+    error: '#C62828',
+    'no-call': '#EF6C00',
+};
+
+// The share sheet has Copy and AirDrop, and needs no native module (unlike expo-clipboard)
+const shareText = (message: string) => Share.share({ message }).catch(() => {});
+
+const formatResult = (testCase: AITestCase, r: CaseResult) => [
+    `${testCase.name} · ${STATUS_LABEL[r.status]} · ${r.provider} · ${r.ms} ms`,
+    ...(r.error ? [`Error: ${r.error}`] : []),
+    ...r.checks.map((c) => `${c.passed ? '✓' : '✗'} ${c.name}`),
+    '',
+    'Raw model response:',
+    r.raw ?? '(none)',
+    '',
+    'What the app shows:',
+    r.output,
+].join('\n');
+
+const stringify = (value: unknown) =>
+    typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? String(value);
+
+async function runCase(testCase: AITestCase, override: ProviderOverride): Promise<CaseResult> {
+    setProviderOverride(override);
+    clearLastCall();
+    let output: string;
+    try {
+        output = stringify(await testCase.run());
+    } catch (e: any) {
+        output = `ERROR: ${e?.message ?? String(e)}`;
+    } finally {
+        setProviderOverride('auto');
+    }
+
+    const call = getLastCall();
+    if (!call) {
+        return { provider: 'none', status: 'no-call', ms: 0, checks: [], raw: null, error: null, output };
+    }
+    if (call.error !== null || call.rawResponse === null) {
+        return { provider: call.provider, status: 'error', ms: call.ms, checks: [], raw: null, error: call.error, output };
+    }
+
+    const raw = call.rawResponse;
+    const json = parseModelJson(raw);
+    const limit = testCase.timeLimitMs ?? DEFAULT_TIME_LIMIT_MS;
+    const checks = [
+        ...testCase.checks.map((c) => {
+            let passed = false;
+            try {
+                passed = c.test({ raw, json });
+            } catch {}
+            return { name: c.name, passed };
+        }),
+        { name: `Answered in under ${limit / 1000}s`, passed: call.ms <= limit },
+    ];
+    const status: Status = checks.every((c) => c.passed) ? 'pass' : 'fail';
+    return { provider: call.provider, status, ms: call.ms, checks, raw, error: null, output };
 }
 
 export default function DevAITestScreen() {
     const router = useRouter();
     const userId = useUserStore((s) => s.user?.id);
     const [availability, setAvailability] = useState('checking...');
+    const [choice, setChoice] = useState<ProviderChoice>('auto');
     const [entryText, setEntryText] = useState(SAMPLE_ENTRIES[0].content);
     const [mood, setMood] = useState('Anxious');
     const [running, setRunning] = useState<string | null>(null);
-    const [results, setResults] = useState<TestResult[]>([]);
-    const scrollRef = useRef<ScrollView>(null);
+    const [results, setResults] = useState<Record<string, CaseResult[]>>({});
+    const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+    const [pipelineStatus, setPipelineStatus] = useState<string | null>(null);
 
     useEffect(() => {
         getAppleAIAvailability().then(setAvailability);
@@ -73,44 +146,122 @@ export default function DevAITestScreen() {
 
     if (!__DEV__) return <Redirect href="/" />;
 
-    const run = async (name: string, fn: () => Promise<unknown>) => {
-        setRunning(name);
-        const start = Date.now();
-        let output: string;
-        try {
-            const value = await fn();
-            output = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-        } catch (e: any) {
-            output = `ERROR: ${e?.message ?? String(e)}`;
+    const overrides: ProviderOverride[] = choice === 'both' ? ['apple', 'gemini'] : [choice];
+
+    const customCase: AITestCase = {
+        id: 'custom',
+        name: 'Custom entry (insights)',
+        description: 'Your own entry text and mood',
+        run: () => generateInsights(entryText, mood, SAMPLE_ENTRIES),
+        checks: insightsChecks,
+    };
+
+    // Runs sequentially: the on-device model handles one request at a time
+    const runCases = async (cases: AITestCase[]) => {
+        for (const testCase of cases) {
+            setRunning(testCase.id);
+            const caseResults: CaseResult[] = [];
+            for (const override of overrides) {
+                caseResults.push(await runCase(testCase, override));
+            }
+            setResults((prev) => ({ ...prev, [testCase.id]: caseResults }));
         }
-        const result = { name, provider: getLastProvider() ?? 'none', ms: Date.now() - start, output };
-        // Append and scroll down so the newest result is visible below the buttons
-        setResults((prev) => [...prev, result]);
         setRunning(null);
     };
 
-    const tests: { name: string; fn: () => Promise<unknown> }[] = [
-        { name: 'generateInsights', fn: () => generateInsights(entryText, mood, SAMPLE_ENTRIES) },
-        { name: 'generatePatternAnalysis', fn: () => generatePatternAnalysis(SAMPLE_ENTRIES, 'Anxious, Stressed') },
-        {
-            name: 'generateMoodTrendTips',
-            fn: () => generateMoodTrendTips(
-                [{ label: 'Anxious', percentage: 40 }, { label: 'Stressed', percentage: 30 }],
-                SAMPLE_ENTRIES
-            ),
-        },
-        { name: 'generatePatternObservation', fn: () => generatePatternObservation(SAMPLE_ENTRIES) },
-        { name: 'generateForYouCards', fn: () => generateForYouCards(SAMPLE_ENTRIES) },
-        { name: 'generateMoodStrategy', fn: () => generateMoodStrategy(mood, SAMPLE_ENTRIES) },
-    ];
+    const runBackgroundPipeline = async () => {
+        setRunning('pipeline');
+        try {
+            if (!userId) throw new Error('Sign in first: the pipeline uses your real entries');
+            // Clear the 12-hour cooldown so the pipeline actually runs
+            await AsyncStorage.removeItem('ugood_pipeline_last_run');
+            await BackgroundProcessor.runPipeline(userId);
+            setPipelineStatus('Pipeline finished. Check the Metro logs for per-step output.');
+        } catch (e: any) {
+            setPipelineStatus(`ERROR: ${e?.message ?? String(e)}`);
+        }
+        setRunning(null);
+    };
 
-    const runBackgroundPipeline = () => run('BackgroundProcessor.runPipeline', async () => {
-        if (!userId) throw new Error('Sign in first: the pipeline uses your real entries');
-        // Clear the 12-hour cooldown so the pipeline actually runs
-        await AsyncStorage.removeItem('ugood_pipeline_last_run');
-        await BackgroundProcessor.runPipeline(userId);
-        return 'Pipeline finished. Check the Metro logs for per-step output.';
-    });
+    const shareAllResults = () => {
+        const allCases = [...AI_TEST_CASES, customCase];
+        const text = allCases
+            .flatMap((c) => (results[c.id] ?? []).map((r) => formatResult(c, r)))
+            .join('\n\n────────\n\n');
+        shareText(text);
+    };
+
+    // Pass counts per provider across every case that has a result
+    const summary = Object.values(results).flat().reduce<Record<string, { pass: number; total: number; ms: number }>>(
+        (acc, r) => {
+            const s = (acc[r.provider] ??= { pass: 0, total: 0, ms: 0 });
+            s.total++;
+            s.ms += r.ms;
+            if (r.status === 'pass') s.pass++;
+            return acc;
+        },
+        {}
+    );
+
+    const renderCase = (testCase: AITestCase) => (
+        <View key={testCase.id} style={styles.card}>
+            <View style={styles.caseHeader}>
+                <View style={styles.caseTitle}>
+                    <Text style={styles.value}>{testCase.name}</Text>
+                    <Text style={styles.label}>{testCase.description}</Text>
+                </View>
+                <TouchableOpacity
+                    style={styles.smallButton}
+                    disabled={running !== null}
+                    onPress={() => runCases([testCase])}
+                >
+                    {running === testCase.id ? <ActivityIndicator /> : <Text style={styles.buttonText}>Run</Text>}
+                </TouchableOpacity>
+            </View>
+
+            {(results[testCase.id] ?? []).map((r, i) => {
+                const key = `${testCase.id}-${i}`;
+                const failed = r.checks.filter((c) => !c.passed);
+                return (
+                    // A plain View (not touchable) so long-press text selection works in the details
+                    <View key={key} style={styles.result}>
+                        <Text style={styles.label}>
+                            <Text style={{ color: STATUS_COLOR[r.status] }}>{STATUS_LABEL[r.status]}</Text>
+                            {` · ${r.provider} · ${r.ms} ms`}
+                        </Text>
+                        {r.error && <Text style={styles.failText}>{r.error}</Text>}
+                        {r.status === 'no-call' && (
+                            <Text style={styles.failText}>The function returned without asking the model.</Text>
+                        )}
+                        {!expanded[key] && failed.map((c) => (
+                            <Text key={c.name} style={styles.failText}>✗ {c.name}</Text>
+                        ))}
+                        {expanded[key] && (
+                            <>
+                                {r.checks.map((c) => (
+                                    <Text key={c.name} style={c.passed ? styles.passText : styles.failText}>
+                                        {c.passed ? '✓' : '✗'} {c.name}
+                                    </Text>
+                                ))}
+                                <Text style={styles.label}>Raw model response</Text>
+                                <Text style={styles.output} selectable>{r.raw ?? '(none)'}</Text>
+                                <Text style={styles.label}>What the app shows</Text>
+                                <Text style={styles.output} selectable>{r.output}</Text>
+                            </>
+                        )}
+                        <View style={styles.links}>
+                            <TouchableOpacity onPress={() => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }))}>
+                                <Text style={styles.link}>{expanded[key] ? 'Hide details' : 'Show details'}</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity onPress={() => shareText(formatResult(testCase, r))}>
+                                <Text style={styles.link}>Copy / share</Text>
+                            </TouchableOpacity>
+                        </View>
+                    </View>
+                );
+            })}
+        </View>
+    );
 
     return (
         <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
@@ -121,11 +272,7 @@ export default function DevAITestScreen() {
                 <Text style={styles.title}>AI Test (dev only)</Text>
             </View>
 
-            <ScrollView
-                ref={scrollRef}
-                contentContainerStyle={styles.content}
-                onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
-            >
+            <ScrollView contentContainerStyle={styles.content}>
                 <View style={styles.card}>
                     <Text style={styles.label}>Apple Intelligence availability</Text>
                     <Text style={[styles.value, availability === 'available' && styles.ok]}>{availability}</Text>
@@ -135,37 +282,54 @@ export default function DevAITestScreen() {
                 </View>
 
                 <View style={styles.card}>
-                    <Text style={styles.label}>Test entry</Text>
+                    <Text style={styles.label}>Model</Text>
+                    <View style={styles.segment}>
+                        {PROVIDER_CHOICES.map((p) => (
+                            <TouchableOpacity
+                                key={p.value}
+                                style={[styles.segmentItem, choice === p.value && styles.segmentItemActive]}
+                                disabled={running !== null}
+                                onPress={() => setChoice(p.value)}
+                            >
+                                <Text style={styles.buttonText}>{p.label}</Text>
+                            </TouchableOpacity>
+                        ))}
+                    </View>
+                    <TouchableOpacity
+                        style={styles.button}
+                        disabled={running !== null}
+                        onPress={() => runCases(AI_TEST_CASES)}
+                    >
+                        <Text style={styles.buttonText}>Run all {AI_TEST_CASES.length} cases</Text>
+                        {running !== null && running !== 'pipeline' && <ActivityIndicator />}
+                    </TouchableOpacity>
+                    {Object.entries(summary).map(([provider, s]) => (
+                        <Text key={provider} style={styles.value}>
+                            {provider}: {s.pass}/{s.total} passed · avg {Math.round(s.ms / s.total)} ms
+                        </Text>
+                    ))}
+                    {Object.keys(results).length > 0 && (
+                        <TouchableOpacity onPress={shareAllResults}>
+                            <Text style={styles.link}>Copy / share all results</Text>
+                        </TouchableOpacity>
+                    )}
+                </View>
+
+                {AI_TEST_CASES.map(renderCase)}
+
+                <View style={styles.card}>
+                    <Text style={styles.label}>Custom entry</Text>
                     <TextInput style={styles.input} value={entryText} onChangeText={setEntryText} multiline />
                     <Text style={styles.label}>Mood</Text>
                     <TextInput style={styles.input} value={mood} onChangeText={setMood} />
                 </View>
-
-                {tests.map((t) => (
-                    <TouchableOpacity
-                        key={t.name}
-                        style={styles.button}
-                        disabled={running !== null}
-                        onPress={() => run(t.name, t.fn)}
-                    >
-                        <Text style={styles.buttonText}>{t.name}</Text>
-                        {running === t.name && <ActivityIndicator />}
-                    </TouchableOpacity>
-                ))}
+                {renderCase(customCase)}
 
                 <TouchableOpacity style={styles.button} disabled={running !== null} onPress={runBackgroundPipeline}>
                     <Text style={styles.buttonText}>Run background pipeline now</Text>
-                    {running === 'BackgroundProcessor.runPipeline' && <ActivityIndicator />}
+                    {running === 'pipeline' && <ActivityIndicator />}
                 </TouchableOpacity>
-
-                {results.map((r, i) => (
-                    <View key={`${r.name}-${i}`} style={styles.card}>
-                        <Text style={styles.label}>
-                            {r.name} · {r.provider} · {r.ms} ms
-                        </Text>
-                        <Text style={styles.output} selectable>{r.output}</Text>
-                    </View>
-                ))}
+                {pipelineStatus && <Text style={styles.output}>{pipelineStatus}</Text>}
             </ScrollView>
         </SafeAreaView>
     );
@@ -198,6 +362,21 @@ const styles = StyleSheet.create({
         padding: spacing.md,
         gap: spacing.sm,
     },
+    caseHeader: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: spacing.sm,
+    },
+    caseTitle: {
+        flex: 1,
+        gap: 2,
+    },
+    result: {
+        borderTopWidth: 1,
+        borderTopColor: colors.light.border,
+        paddingTop: spacing.sm,
+        gap: 4,
+    },
     label: {
         fontSize: 13,
         fontWeight: '600',
@@ -210,9 +389,21 @@ const styles = StyleSheet.create({
     ok: {
         color: '#2E7D32',
     },
+    passText: {
+        fontSize: 13,
+        color: '#2E7D32',
+    },
+    failText: {
+        fontSize: 13,
+        color: '#C62828',
+    },
     link: {
         color: colors.light.accent,
         fontWeight: '600',
+    },
+    links: {
+        flexDirection: 'row',
+        gap: spacing.lg,
     },
     input: {
         borderWidth: 1,
@@ -221,6 +412,20 @@ const styles = StyleSheet.create({
         padding: spacing.sm,
         color: colors.light.text,
     },
+    segment: {
+        flexDirection: 'row',
+        gap: spacing.xs,
+    },
+    segmentItem: {
+        flex: 1,
+        alignItems: 'center',
+        paddingVertical: spacing.sm,
+        borderRadius: borderRadius.sm,
+        backgroundColor: colors.light.background,
+    },
+    segmentItemActive: {
+        backgroundColor: colors.light.primary,
+    },
     button: {
         flexDirection: 'row',
         justifyContent: 'space-between',
@@ -228,6 +433,14 @@ const styles = StyleSheet.create({
         backgroundColor: colors.light.primary,
         borderRadius: borderRadius.md,
         padding: spacing.md,
+    },
+    smallButton: {
+        minWidth: 56,
+        alignItems: 'center',
+        backgroundColor: colors.light.primary,
+        borderRadius: borderRadius.sm,
+        paddingVertical: spacing.sm,
+        paddingHorizontal: spacing.md,
     },
     buttonText: {
         fontSize: 15,
