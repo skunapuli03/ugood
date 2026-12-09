@@ -10,7 +10,8 @@
     "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.skunapuli.ugood"
+      "bundleIdentifier": "com.skunapuli.ugood",
+      "appleTeamId": "DZ2GWX6L4W"
     },
     "android": {
       "adaptiveIcon": {
